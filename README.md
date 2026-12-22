@@ -12,7 +12,7 @@ Voice-driven desktop agent for Windows and Linux. Speak or type a task, and Spok
 - Works with local models through Ollama/LM Studio or any OpenAI-compatible vision API.
 - One Rust binary: screen capture, audio recording, speech-to-text, model calls, input injection and optional speech synthesis.
 - Review-first controls: `--dry-run` plans every action without touching the desktop, `--confirm` asks before each action, and `--json` emits a machine-readable result.
-- No telemetry, no hosted backend, no telemetry SDK.
+- No telemetry and no hosted backend.
 
 ## Features
 
@@ -20,7 +20,7 @@ Voice-driven desktop agent for Windows and Linux. Speak or type a task, and Spok
 - Actions: `click` (left/right/middle, optional click count), `double_click`, `right_click`, `move`, `drag`, `scroll`, `type`, `key` with modifiers, `wait` and `done`.
 - Normalized 0..1 coordinates mapped to the selected monitor's desktop origin, so multi-monitor setups with offsets and negative coordinates work.
 - Monitor screenshot capture via `xcap`, downscaled and JPEG-encoded before sending to the model (`--image-width`, default 1280).
-- OpenAPI-compatible chat completions client with optional Bearer key read only from an environment variable (never from CLI arguments or logs).
+- OpenAI-compatible chat completions client with optional Bearer key read only from an environment variable (never from CLI arguments or logs).
 - Push-to-talk microphone recording via `cpal`; Enter starts recording, Enter again stops it, or `--seconds N` sets a fixed duration.
 - Speech-to-text through an OpenAI-compatible `/audio/transcriptions` endpoint or a local command template such as `whisper-cli -f {wav} -nt`.
 - Optional spoken summaries through the system speech synthesizer (Windows SAPI, Linux `espeak-ng`/`espeak`/`spd-say`) or a custom `--tts-command`.
