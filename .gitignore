@@ -1,0 +1,5 @@
+/target
+.env
+*.wav
+models/
+spokendesk.toml
