@@ -2,8 +2,24 @@
 name = "spokendesk"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "AGPL-3.0-only"
 description = "Voice-driven desktop agent for Windows and Linux"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+cpal = "0.15"
+enigo = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+xcap = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"
