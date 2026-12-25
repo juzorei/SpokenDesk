@@ -3,6 +3,19 @@
 All notable changes to SpokenDesk are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `spokendesk preview <PLAN> [--annotations PATH]` reviews saved dry-run JSON or an action array offline without executing anything. It prints a numbered summary without free-form input and can create a new VoiceLens annotations file without overwriting existing files.
+
+### Fixed
+
+- Separate source image size and resized model JPEGs from live monitor geometry. `do --image` and `voice --image` now require `--dry-run`, even with `--confirm`. Missing live geometry also blocks execution.
+- Keep pointer coordinates on the selected monitor, including its last pixel, negative desktop offsets and both ends of a drag. Positive `dy` now scrolls down with Enigo 0.6.1.
+- Resolve physical X11 coordinates by XRandR output ID instead of reversing `xcap`'s DPI rounding. Refuse input if the mapping is ambiguous, changes during capture or does not match the original pixels; planning remains available with `--dry-run`.
+- Report microphone stream failures and discard the entire failed recording before saving, transcription or agent execution.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added

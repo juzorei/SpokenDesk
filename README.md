@@ -30,7 +30,7 @@ Voice-driven desktop agent for Windows and Linux. Speak or type a task, and Spok
 ## Requirements
 
 - Rust 1.89 or newer to build from source.
-- Windows 10/11 or Linux with a graphical session (X11 recommended; Wayland support depends on the input/capture backends).
+- Windows 10/11 or Linux with a graphical session. Live input on Linux requires X11 with a single X root and XRandR monitor information.
 - A vision-language model endpoint. Default: local Ollama at `http://127.0.0.1:11434/v1` with model `qwen2.5vl:7b`.
 - Optional for voice mode: a microphone and either a speech-to-text API key or a local `whisper-cli`/`whisper.cpp` installation.
 - Linux build packages: ALSA headers (`libasound2-dev`) and X11/XCB development libraries (for example `libxcb1-dev`, `libxcb-randr0-dev`, `libpipewire-0.3-dev` depending on distribution).
@@ -52,6 +52,9 @@ ollama serve
 
 # Plan without executing any input, then inspect the steps:
 ./target/release/spokendesk do "Open the Settings app and turn on dark mode" --dry-run
+
+# Plan against a saved image without capturing or controlling the desktop:
+./target/release/spokendesk do "Find the Settings button" --image screenshot.png --dry-run --json
 
 # Execute with confirmation before each action:
 ./target/release/spokendesk do "Open the Settings app and turn on dark mode" --confirm
@@ -91,6 +94,8 @@ export SPOKENDESK_STT_MODEL="whisper-1"
 
 The `{wav}` placeholder is replaced with a safely quoted path to a temporary WAV file. The command must print the transcript to stdout. `--stt-command` can also be set with the `SPOKENDESK_STT_COMMAND` environment variable.
 
+If the microphone stream reports an error, SpokenDesk discards that recording at stop, even if it already contains samples. It does not save the failed turn, transcribe it or run the agent. Interactive mode prompts again; `--once` exits with an error.
+
 Other voice shortcuts:
 
 ```bash
@@ -110,9 +115,39 @@ Other voice shortcuts:
 | --- | --- |
 | `do <TASK> [--audio WAV]` | Run a desktop task from text; with `--audio`, transcribe the WAV first and append it to `TASK` (or use alone). |
 | `voice [--once] [--seconds N] [--audio WAV] [--save-audio DIR]` | Push-to-talk microphone loop, or process one WAV with `--audio`. `--once` exits after one utterance. |
+| `preview <PLAN> [--annotations PATH]` | Review a saved plan offline and optionally create a new VoiceLens annotations file. |
 | `capture --output PATH [--monitor N]` | Save a full-resolution PNG screenshot of one monitor. |
 | `transcribe --audio WAV` | Transcribe a WAV file with the configured STT backend and print the text. |
 | `devices` | List detected monitors (index, size, position, primary flag) and audio input devices. |
+
+### Review a saved plan offline
+
+Unlike `do --dry-run`, `preview` never calls a model or uses the network, desktop, devices, audio or speech services. It does not execute actions or wait. Use a local JSON file saved from `do --dry-run --json` (flat action fields in `steps`) or a plain array such as `[{"action":"click","x":0.28,"y":0.33}]`.
+
+```bash
+spokendesk preview plan.json
+spokendesk preview plan.json --annotations marks.json
+
+# Optional: run VoiceLens separately with the matching screenshot.
+voicelens svg --annotations marks.json --image screen.png --output review.svg
+```
+
+The file must be at most 1 MiB and contain 1–50 actions. Coordinates must be in `0..=1`; `scroll` takes both `x` and `y` or neither. The whole plan is checked before output. Unknown or incomplete actions are rejected: for example, `type`, `key` and `done` need nonempty text, a key and a summary, respectively.
+
+`preview` numbers steps from 1 in array order, ignoring saved step numbers. Only fixed action labels and coordinates appear in the summary, not the task, typed text, key names, modifiers or model messages. Keep the original plan private: `--json` still includes those details.
+
+With `--annotations`, `preview` still prints the summary to stdout and atomically creates a **new file** in the destination directory. It refuses any existing path, including the plan itself or a link to it. For the sample click, the VoiceLens JSON is:
+
+```json
+{
+  "answer": "Preview only, no actions executed.\n1. Left click at (0.28, 0.33)",
+  "annotations": [
+    {"kind":"circle","x":0.26,"y":0.31,"w":0.04,"h":0.04,"text":"1"}
+  ]
+}
+```
+
+`answer` omits stdout's final newline. Circle `x` and `y` are the top-left corner, not the center. Circles center on clicks, moves and positioned scrolls, shifting inward at the edges. A drag at step 2 gets `2a` at the start and `2b` at the end. Steps without positions appear only in the summary.
 
 ### Agent and model options
 
@@ -129,7 +164,7 @@ These options are accepted by `do` and `voice`:
 | `--image-width <PIXELS>` | `1280` | Downscale screenshots so the longest side is at most this value, 320..=4096. |
 | `--dry-run` | off | Plan only: log actions without moving the mouse, clicking, typing or waiting. |
 | `--confirm` | off | Ask `Execute ...? [y/N]` before each action. |
-| `--image <PATH>` | off | Use a static image instead of live monitor capture (useful for deterministic tests and replay). |
+| `--image <PATH>` | off | Replay a static image for planning only. Requires `--dry-run` for both `do` and `voice`; `--confirm` does not enable execution. |
 | `--json` | off | Print the final result as JSON on stdout; progress stays on stderr. |
 | `--speak` | off | Speak the final summary using system TTS or `--tts-command`. |
 | `--tts-command <COMMAND>` | env `SPOKENDESK_TTS_COMMAND` | Command that speaks text received on stdin (may also contain `{text}`). |
@@ -147,11 +182,11 @@ Accepted by `do` (with `--audio`), `voice` and `transcribe`:
 
 ## How it works
 
-1. SpokenDesk captures the selected monitor, resizes it to `--image-width` and encodes a JPEG.
+1. SpokenDesk captures the selected monitor or loads `--image`, then resizes and encodes a JPEG for the model. The prompt reports the original image size. Only a live frame with a known monitor origin and valid dimensions can drive input. If that mapping is unavailable, execution stops; `--dry-run` can still plan from the image.
 2. It sends the screenshot plus the task, current step and previous action summaries to the configured model using the OpenAI chat completions format with an `image_url` data URL.
 3. The model must return one JSON action object. Common aliases are normalized (`right_click`, `doubleclick`, `write`, `press_key`, `hotkey`, `finish`, and others).
 4. SpokenDesk validates the action, logs it to stderr, and (unless `--dry-run`) executes it:
-   - normalized coordinates are clamped to 0..1 and mapped to `monitor origin + coordinate × monitor size`;
+   - clicks, moves, both drag points and positioned scrolls use the live monitor size, not the resized JPEG. Each rounded local coordinate is clamped to `0..size-1` before adding the signed desktop origin. Windows uses physical desktop coordinates;
    - typing maps characters and newlines to Unicode/Return keys;
    - special keys (Enter, Tab, Escape, arrows, Home/End, PageUp/PageDown, Insert, Delete, CapsLock, PrintScreen, F1–F12) and modifiers (`ctrl`, `shift`, `alt`, `meta`/`win`) are supported;
    - drag presses the left button, moves to the end point and releases it;
@@ -185,8 +220,8 @@ Model API errors include the HTTP status and a truncated response snippet, but n
 
 ## Safety and privacy
 
-- When not using `--dry-run`, SpokenDesk injects real mouse and keyboard input into the active desktop with your user's permissions. There is no sandbox.
-- Start with `--dry-run` to inspect planned actions, or use `--confirm` for step-by-step approval.
+- `do` and `voice` without `--dry-run` inject real mouse and keyboard input into the active desktop with your user's permissions. There is no sandbox.
+- Start with `--dry-run` to inspect planned actions, or use `--confirm` for step-by-step approval. A dry run skips input, waits and confirmation prompts, but still calls the configured model and any requested speech services. Use `--image` to avoid live capture; the same image is reused at every step and JSON actions report `executed: false`.
 - Screenshots, task text and action history are sent only to the configured model endpoint; audio and transcripts are sent only to the configured STT endpoint or local command. There is no telemetry.
 - API keys are read from environment variables named by `--api-key-env` / `--stt-api-key-env` and are never printed, logged or included in errors.
 - Temporary WAV recordings are deleted after transcription unless `--save-audio DIR` is used.
@@ -194,21 +229,22 @@ Model API errors include the HTTP status and a truncated response snippet, but n
 
 ## Platform support and limitations
 
-- Windows 10/11 and Linux are the target desktop platforms. Screen capture, input injection and microphone capture depend on `xcap`, `enigo` and `cpal`; Wayland input injection may be restricted by the compositor, so X11 is recommended on Linux.
+- On X11, SpokenDesk uses the selected output's physical XRandR rectangle for XTest input. It does not multiply the truncated logical coordinates from `xcap` by `Xft.dpi/96`: at 2× scale, for example, that could turn a physical origin of 1921 into 1920.
+- Detected Wayland sessions, multiple X roots, missing or ambiguous output mappings and coordinates outside XTest's range disable live input. If capture works, use `--dry-run` for planning. `devices` marks unavailable input geometry explicitly.
 - No built-in vision model or speech model is bundled. You provide an OpenAI-compatible endpoint or a local STT command; local model setup is outside the binary.
 - Voice input is push-to-talk (Enter start/stop or fixed `--seconds`), not continuous wake-word listening.
 - Only the current screenshot is sent on each step; previous context is compacted to action summaries, so tasks that require comparing many historical screens may need smaller steps or a model with strong reasoning.
 - No browser DOM, accessibility-tree or OCR-based grounding: actions are chosen from the screenshot by the model.
 - Typing uses Unicode key events; some applications or keyboard layouts may require different input methods.
-- High-DPI scaling and unusual multi-monitor negative origins are handled on a best-effort basis; verify coordinates with `--dry-run` first.
+- The same output, origin and size must be reported before and after capture, and the original pixel dimensions must match. This check does not detect layout changes made later, while the model is planning.
 - No macOS support target, no audio playback/capture streaming, no clipboard integration and no file-transfer tools yet.
 
 ## Development
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked --workspace --all-features
 ```
 
 Tests include unit coverage for action parsing, coordinate mapping, capture resizing, WAV encoding, STT request/response handling, shell command quoting, and integration tests using a scripted mock model server with `--dry-run` (no real screen or microphone required).
