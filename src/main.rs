@@ -2,6 +2,7 @@ mod agent;
 mod audio;
 mod capture;
 mod input;
+mod preview;
 mod provider;
 mod stt;
 mod tts;
@@ -42,6 +43,14 @@ enum Command {
     Do(DoArgs),
     /// Talk to the agent with push-to-talk microphone input.
     Voice(VoiceArgs),
+    /// Review a saved JSON plan offline without executing any actions.
+    Preview {
+        /// JSON result from do --dry-run --json or an array of actions.
+        plan: PathBuf,
+        /// Create a new VoiceLens annotations file without overwriting anything.
+        #[arg(long, value_name = "PATH")]
+        annotations: Option<PathBuf>,
+    },
     /// Capture a monitor screenshot to a PNG file.
     Capture(CaptureArgs),
     /// Transcribe a WAV file with the configured speech-to-text backend.
@@ -133,8 +142,8 @@ struct AgentArgs {
     /// Ask for confirmation before executing each action.
     #[arg(long)]
     confirm: bool,
-    /// Use a static image instead of capturing a monitor (useful for dry runs and tests).
-    #[arg(long, value_name = "PATH")]
+    /// Plan from a static image instead of a live monitor (requires --dry-run).
+    #[arg(long, value_name = "PATH", requires = "dry_run")]
     image: Option<PathBuf>,
     /// Emit the result as JSON on stdout (progress still goes to stderr).
     #[arg(long)]
@@ -206,6 +215,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Do(args) => cmd_do(args).await,
         Command::Voice(args) => cmd_voice(args).await,
+        Command::Preview { plan, annotations } => preview::run(&plan, annotations.as_deref()),
         Command::Capture(args) => {
             let (width, height, bytes) = capture::capture_png_to_file(args.monitor, &args.output)?;
             println!(
@@ -377,7 +387,7 @@ fn record_interactive(seconds: Option<u64>) -> Result<audio::RecordedAudio> {
             let _ = io::stdin().read_line(&mut line)?;
         }
     }
-    Ok(recorder.stop())
+    recorder.stop()
 }
 
 /// Returns the recording path and whether it is temporary and should be removed.
@@ -471,14 +481,14 @@ fn cmd_devices() -> Result<()> {
     match capture::list_monitors() {
         Ok(monitors) if !monitors.is_empty() => {
             for monitor in monitors {
+                let position = match monitor.geometry {
+                    Some(g) => format!("{}x{} at ({}, {})", g.width, g.height, g.x, g.y),
+                    None => "input geometry unavailable".to_string(),
+                };
                 println!(
-                    "  [{}] {} {}x{} at ({}, {}){}",
+                    "  [{}] {} {position}{}",
                     monitor.index,
                     monitor.name,
-                    monitor.width,
-                    monitor.height,
-                    monitor.x,
-                    monitor.y,
                     if monitor.primary { " (primary)" } else { "" }
                 );
             }
@@ -571,6 +581,18 @@ mod tests {
     }
 
     #[test]
+    fn static_images_require_explicit_planning_even_with_confirmation() {
+        for mut args in [vec!["do", "task"], vec!["voice", "--once"]] {
+            args.extend(["--image", "fixture.png", "--confirm"]);
+            let err = parse(&args).expect_err("an unbound image must not drive the desktop");
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(err.to_string().contains("--dry-run"));
+            args.extend(["--dry-run", "--json"]);
+            assert!(parse(&args).is_ok());
+        }
+    }
+
+    #[test]
     fn do_requires_task_or_audio() {
         assert!(parse(&["do"]).is_err());
         assert!(parse(&["do", "--audio", "a.wav"]).is_ok());
@@ -609,6 +631,25 @@ mod tests {
             parse(&["devices"]).unwrap().command,
             Command::Devices
         ));
+    }
+
+    #[test]
+    fn preview_accepts_only_a_plan_and_optional_annotations() {
+        assert!(parse(&["preview", "plan.json"]).is_ok());
+        assert!(parse(&["preview", "plan.json", "--annotations", "marks.json"]).is_ok());
+        assert!(parse(&["preview"]).is_err());
+        for flag in ["--confirm", "--speak", "--dry-run", "--execute", "--json"] {
+            assert!(parse(&["preview", "plan.json", flag]).is_err());
+        }
+        for flag in [
+            "--audio",
+            "--image",
+            "--model",
+            "--base-url",
+            "--stt-command",
+        ] {
+            assert!(parse(&["preview", "plan.json", flag, "unused"]).is_err());
+        }
     }
 
     #[test]

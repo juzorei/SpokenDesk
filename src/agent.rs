@@ -119,7 +119,7 @@ pub fn parse_action(raw: &str) -> Result<Action> {
                 continue;
             }
         };
-        match parse_action_value(value) {
+        match parse_action_value(value, ActionSource::Model) {
             Ok(action) => return Ok(action),
             Err(err) => last_error = err,
         }
@@ -163,7 +163,31 @@ fn normalize_action_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace(['-', ' '], "_")
 }
 
-fn parse_action_value(mut value: Value) -> std::result::Result<Action, String> {
+enum ActionSource {
+    Model,
+    Plan,
+}
+
+/// Parse exactly one saved step. Never propagate model parser diagnostics: they
+/// can include arbitrary input, even for a malformed field or unknown action.
+pub(crate) fn parse_plan_action(value: Value) -> Option<Action> {
+    let has_position = value.get("x").is_some() || value.get("y").is_some();
+    let action = parse_action_value(value, ActionSource::Plan).ok()?;
+    match &action {
+        // Serde treats explicit nulls as absent for optional coordinates.
+        Action::Scroll {
+            x: None, y: None, ..
+        } if has_position => None,
+        Action::Type { text } if text.is_empty() => None,
+        Action::Key { key, .. } if key.is_empty() => None,
+        _ => Some(action),
+    }
+}
+
+fn parse_action_value(
+    mut value: Value,
+    source: ActionSource,
+) -> std::result::Result<Action, String> {
     let Some(map) = value.as_object_mut() else {
         return Err("action must be a JSON object".to_string());
     };
@@ -208,6 +232,24 @@ fn parse_action_value(mut value: Value) -> std::result::Result<Action, String> {
             map.insert("action".into(), Value::String("key".into()));
         }
         "hotkey" | "shortcut" | "key_combo" | "key_combination" => {
+            // The model normalizer discards invalid parts, which can change the key.
+            if matches!(source, ActionSource::Plan) {
+                if let Some(keys) = map.get("keys") {
+                    let keys = keys.as_array().ok_or("invalid hotkey keys")?;
+                    if keys.is_empty()
+                        || keys
+                            .iter()
+                            .any(|key| key.as_str().is_none_or(|s| s.trim().is_empty()))
+                    {
+                        return Err("invalid hotkey keys".into());
+                    }
+                }
+                if let Some(combo) = map.get("key").and_then(Value::as_str) {
+                    if combo.split('+').any(|part| part.trim().is_empty()) {
+                        return Err("invalid hotkey combination".into());
+                    }
+                }
+            }
             normalize_hotkey(map)?;
             map.insert("action".into(), Value::String("key".into()));
         }
@@ -232,7 +274,11 @@ fn parse_action_value(mut value: Value) -> std::result::Result<Action, String> {
             .find_map(|key| map.get(*key).and_then(Value::as_str))
             .map(str::trim)
             .filter(|summary| !summary.is_empty())
-            .unwrap_or("Task completed.")
+            .or(match source {
+                ActionSource::Model => Some("Task completed."),
+                ActionSource::Plan => None,
+            })
+            .ok_or("done requires a summary")?
             .to_string();
         map.insert("summary".into(), Value::String(summary));
     }
@@ -240,14 +286,19 @@ fn parse_action_value(mut value: Value) -> std::result::Result<Action, String> {
         if let Some(button) = map.get("button").and_then(Value::as_str) {
             let normalized = button.trim().to_ascii_lowercase();
             if !matches!(normalized.as_str(), "left" | "right" | "middle") {
+                if matches!(source, ActionSource::Plan) {
+                    return Err("invalid click button".into());
+                }
                 map.insert("button".into(), Value::String("left".into()));
             } else {
                 map.insert("button".into(), Value::String(normalized));
             }
         }
-        if map.get("count").is_none() {
-            if let Some(clicks) = map.get("clicks").and_then(Value::as_u64) {
-                map.insert("count".into(), Value::from(clicks));
+        if let Some(clicks) = map.get("clicks") {
+            if let Some(count) = clicks.as_u64() {
+                map.entry("count").or_insert_with(|| Value::from(count));
+            } else if matches!(source, ActionSource::Plan) {
+                return Err("invalid click count".into());
             }
         }
     }
@@ -449,6 +500,15 @@ pub async fn run_agent(
         let frame = screen
             .next_frame()
             .with_context(|| format!("failed to capture the screen before step {step}"))?;
+        let desktop = if options.dry_run {
+            None
+        } else {
+            Some(
+                frame
+                    .desktop
+                    .context("no reliable monitor geometry; use --dry-run to plan without input")?,
+            )
+        };
         let action = provider
             .next_action(task, step, max_steps, &history, &frame)
             .await
@@ -493,14 +553,14 @@ pub async fn run_agent(
             });
         }
 
-        if !options.dry_run {
+        if let Some(desktop) = desktop {
             match &action {
                 Action::Wait { seconds } => {
                     let seconds = seconds.clamp(0.0, 10.0);
                     tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
                 }
                 _ => executor
-                    .execute(&action, &frame)
+                    .execute(&action, &desktop)
                     .with_context(|| format!("failed to execute action at step {step}"))?,
             }
         }
@@ -622,6 +682,34 @@ mod tests {
             parse_action(r#"{"action":"sleep","milliseconds":500}"#).unwrap(),
             Action::Wait { seconds: 0.5 }
         );
+    }
+
+    #[test]
+    fn malformed_aliases_are_tolerated_only_in_model_responses() {
+        for part in [json!(null), json!(42), json!(""), json!("   ")] {
+            let hotkey = json!({"action":"hotkey", "keys":["ctrl", part]});
+            assert_eq!(
+                parse_action(&hotkey.to_string()).unwrap(),
+                Action::Key {
+                    key: "ctrl".into(),
+                    modifiers: vec![]
+                }
+            );
+            assert!(parse_plan_action(hotkey).is_none());
+        }
+        for combo in ["ctrl+", "+a", "ctrl+ +a", "ctrl++a", " "] {
+            let hotkey = json!({"action":"hotkey", "key":combo});
+            assert!(parse_action(&hotkey.to_string()).is_ok());
+            assert!(parse_plan_action(hotkey).is_none());
+        }
+        for count in [json!(-1), json!("2")] {
+            let click = json!({"action":"click", "x":0, "y":1, "clicks":count});
+            assert!(matches!(
+                parse_action(&click.to_string()).unwrap(),
+                Action::Click { count: None, .. }
+            ));
+            assert!(parse_plan_action(click).is_none());
+        }
     }
 
     #[test]

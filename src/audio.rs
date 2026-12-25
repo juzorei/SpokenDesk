@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// List names of available audio input devices.
 pub fn list_input_devices() -> Result<Vec<String>> {
@@ -54,8 +54,16 @@ impl RecordedAudio {
 pub struct Recorder {
     stream: Option<cpal::Stream>,
     samples: Arc<Mutex<Vec<i16>>>,
+    stream_error: Arc<OnceLock<cpal::StreamError>>,
     sample_rate: u32,
     channels: u16,
+}
+
+fn stream_error_handler(error: Arc<OnceLock<cpal::StreamError>>) -> impl FnMut(cpal::StreamError) {
+    move |err| {
+        // Keep the first failure even if callbacks later resume delivering samples.
+        let _ = error.set(err);
+    }
 }
 
 impl Recorder {
@@ -73,7 +81,8 @@ impl Recorder {
         let channels = config.channels;
 
         let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
-        let err_fn = |err| eprintln!("audio stream error: {err}");
+        let stream_error = Arc::new(OnceLock::new());
+        let err_fn = stream_error_handler(stream_error.clone());
 
         let stream = match sample_format {
             SampleFormat::F32 => {
@@ -134,24 +143,28 @@ impl Recorder {
         Ok(Self {
             stream: Some(stream),
             samples,
+            stream_error,
             sample_rate,
             channels,
         })
     }
 
     /// Stop the microphone stream and return the captured audio.
-    pub fn stop(mut self) -> RecordedAudio {
+    pub fn stop(mut self) -> Result<RecordedAudio> {
+        // Drop the stream before inspecting its callbacks' final state.
         drop(self.stream.take());
-        let samples = self
+        if let Some(error) = self.stream_error.get() {
+            return Err(anyhow!("audio stream error: {error}"));
+        }
+        let mut samples = self
             .samples
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        RecordedAudio {
+            .map_err(|_| anyhow!("audio sample buffer poisoned"))?;
+        Ok(RecordedAudio {
             sample_rate: self.sample_rate,
             channels: self.channels,
-            samples,
-        }
+            samples: std::mem::take(&mut *samples),
+        })
     }
 }
 
@@ -184,6 +197,34 @@ pub fn wav_bytes(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recorder() -> Recorder {
+        Recorder {
+            stream: None,
+            samples: Arc::new(Mutex::new(vec![1, -1, 2, -2])),
+            stream_error: Arc::default(),
+            sample_rate: 16_000,
+            channels: 1,
+        }
+    }
+
+    #[test]
+    fn stream_failure_discards_even_a_nonempty_recording() {
+        let recorder = recorder();
+        let mut on_error = stream_error_handler(recorder.stream_error.clone());
+        on_error(cpal::StreamError::DeviceNotAvailable);
+        let err = recorder
+            .stop()
+            .expect_err("partial audio must not reach STT");
+        assert!(err.to_string().contains("audio stream"));
+    }
+
+    #[test]
+    fn clean_stop_preserves_recorded_samples() {
+        let audio = recorder().stop().unwrap();
+        assert_eq!(audio.samples, [1, -1, 2, -2]);
+        assert_eq!((audio.sample_rate, audio.channels), (16_000, 1));
+    }
 
     #[test]
     fn builds_valid_wav_header() {

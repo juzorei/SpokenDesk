@@ -1,30 +1,114 @@
 use anyhow::{anyhow, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, RgbaImage};
-use serde::Serialize;
 use std::io::Cursor;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use x11rb::protocol::randr::MonitorInfo as RandrMonitor;
+#[cfg(all(test, not(target_os = "linux")))]
+use x11rb_protocol::protocol::randr::MonitorInfo as RandrMonitor;
 
-/// A screenshot ready to send to a vision model, plus the monitor geometry
-/// needed to map normalized coordinates back to desktop pixels.
+/// Model pixels are not a coordinate system for desktop input.
 #[derive(Debug, Clone)]
 pub struct ScreenFrame {
     pub bytes: Vec<u8>,
     pub mime: &'static str,
-    pub origin_x: i32,
-    pub origin_y: i32,
-    pub screen_width: u32,
-    pub screen_height: u32,
+    pub source_size: (u32, u32),
+    pub desktop: Option<MonitorGeometry>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct MonitorSummary {
-    pub index: usize,
-    pub name: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorGeometry {
+    output: u32,
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl MonitorGeometry {
+    pub fn new(output: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
+        x.checked_add_unsigned(width.checked_sub(1)?)?;
+        y.checked_add_unsigned(height.checked_sub(1)?)?;
+        Some(Self {
+            output,
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn from_monitor(monitor: &xcap::Monitor) -> Option<Self> {
+        Self::new(
+            monitor.id().ok()?,
+            monitor.x().ok()?,
+            monitor.y().ok()?,
+            monitor.width().ok()?,
+            monitor.height().ok()?,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn from_monitor(monitor: &xcap::Monitor) -> Option<Self> {
+        use x11rb::{connection::Connection, protocol::randr::ConnectionExt};
+        // XWayland and independent roots do not establish a single XTest coordinate space.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+            || std::env::var_os("WAYLAND_SOCKET").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+        {
+            return None;
+        }
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let roots = &conn.setup().roots;
+        if roots.len() != 1 {
+            return None;
+        }
+        let reply = conn
+            .randr_get_monitors(roots.get(screen)?.root, true)
+            .ok()?
+            .reply()
+            .ok()?;
+        Self::from_randr(monitor.id().ok()?, &reply.monitors)
+    }
+
+    // xcap 0.10.2 exposes the XRandR output ID, but divides the rectangle by
+    // Xft.dpi/96 and truncates it. Use the raw rectangle used for capture instead.
+    #[cfg(any(target_os = "linux", test))]
+    fn from_randr(output: u32, monitors: &[RandrMonitor]) -> Option<Self> {
+        let mut matches = monitors.iter().filter(|m| m.outputs.contains(&output));
+        let m = matches.next()?;
+        if output == 0 || matches.next().is_some() {
+            return None;
+        }
+        // XTest takes signed 16-bit root coordinates, including the last pixel.
+        m.x.checked_add_unsigned(m.width.checked_sub(1)?)?;
+        m.y.checked_add_unsigned(m.height.checked_sub(1)?)?;
+        Self::new(
+            output,
+            m.x.into(),
+            m.y.into(),
+            m.width.into(),
+            m.height.into(),
+        )
+    }
+}
+
+fn verified_mapping(
+    before: Option<MonitorGeometry>,
+    after: Option<MonitorGeometry>,
+    pixels: (u32, u32),
+) -> Option<MonitorGeometry> {
+    let rect = before?;
+    (after == Some(rect) && pixels == (rect.width, rect.height)).then_some(rect)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorSummary {
+    pub index: usize,
+    pub name: String,
+    pub geometry: Option<MonitorGeometry>,
     pub primary: bool,
 }
 
@@ -39,10 +123,7 @@ pub fn list_monitors() -> Result<Vec<MonitorSummary>> {
             name: monitor
                 .name()
                 .unwrap_or_else(|_| format!("Monitor {}", index + 1)),
-            x: monitor.x().unwrap_or(0),
-            y: monitor.y().unwrap_or(0),
-            width: monitor.width().unwrap_or(0),
-            height: monitor.height().unwrap_or(0),
+            geometry: MonitorGeometry::from_monitor(monitor),
             primary: monitor.is_primary().unwrap_or(false),
         })
         .collect())
@@ -57,22 +138,16 @@ pub fn capture_frame(monitor_index: usize, max_width: u32) -> Result<ScreenFrame
             monitors.len()
         )
     })?;
-    let origin_x = monitor.x().unwrap_or(0);
-    let origin_y = monitor.y().unwrap_or(0);
-    let screen_width = monitor.width().context("failed to read monitor width")?;
-    let screen_height = monitor.height().context("failed to read monitor height")?;
+    let before = MonitorGeometry::from_monitor(monitor);
     let image = monitor
         .capture_image()
         .context("failed to capture monitor")?;
-    let (bytes, _, _) = encode_jpeg_frame(image, max_width)?;
-    Ok(ScreenFrame {
-        bytes,
-        mime: "image/jpeg",
-        origin_x,
-        origin_y,
-        screen_width,
-        screen_height,
-    })
+    let desktop = verified_mapping(
+        before,
+        MonitorGeometry::from_monitor(monitor),
+        image.dimensions(),
+    );
+    model_frame(image, max_width, desktop)
 }
 
 /// Save a full-resolution PNG screenshot (used by `spokendesk capture`).
@@ -108,15 +183,21 @@ pub fn capture_png_to_file(monitor_index: usize, output: &Path) -> Result<(u32, 
 /// debugging and deterministic dry runs.
 pub fn load_frame_from_path(path: &Path, max_width: u32) -> Result<ScreenFrame> {
     let image = image::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let image = image.to_rgba8();
-    let (bytes, image_width, image_height) = encode_jpeg_frame(image, max_width)?;
+    model_frame(image.to_rgba8(), max_width, None)
+}
+
+fn model_frame(
+    image: RgbaImage,
+    max_width: u32,
+    desktop: Option<MonitorGeometry>,
+) -> Result<ScreenFrame> {
+    let source_size = image.dimensions();
+    let (bytes, _, _) = encode_jpeg_frame(image, max_width)?;
     Ok(ScreenFrame {
         bytes,
         mime: "image/jpeg",
-        origin_x: 0,
-        origin_y: 0,
-        screen_width: image_width,
-        screen_height: image_height,
+        source_size,
+        desktop,
     })
 }
 
@@ -155,6 +236,78 @@ fn resize_for_model(image: RgbaImage, max_width: u32) -> (RgbaImage, u32, u32) {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn x11_uses_the_exact_output_rect_even_at_double_dpi() {
+        use x11rb_protocol::protocol::randr::MonitorInfo;
+        let primary = MonitorInfo {
+            outputs: vec![1],
+            width: 1921,
+            height: 1080,
+            ..Default::default()
+        };
+        let second = MonitorInfo {
+            outputs: vec![2, 3],
+            x: 1921,
+            y: 240,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        let monitors = [primary, second];
+        let rect = MonitorGeometry::from_randr(3, &monitors).unwrap();
+        // xcap's truncated logical x at Xft.dpi=192 is 960, not invertible to 1921.
+        assert_eq!(rect.x / 2, 960);
+        assert_eq!(crate::input::to_screen_pixels(0.5, 0.5, &rect), (2881, 780));
+        assert_eq!(
+            crate::input::to_screen_pixels(1.0, 1.0, &rect),
+            (3840, 1319)
+        );
+        assert!(MonitorGeometry::from_randr(4, &monitors).is_none());
+        let duplicate = [monitors[1].clone(), monitors[1].clone()];
+        assert!(MonitorGeometry::from_randr(3, &duplicate).is_none());
+    }
+
+    #[test]
+    fn x11_rejects_logical_or_changing_rectangles_for_a_physical_frame() {
+        let scale = 2;
+        let logical = MonitorGeometry::new(7, 1921 / scale, 240 / scale, 960, 540);
+        let physical = MonitorGeometry::new(7, 1921, 240, 1920, 1080);
+        let moved = MonitorGeometry::new(7, 1920, 240, 1920, 1080);
+        let pixels = (1920, 1080);
+        assert!(verified_mapping(logical, logical, pixels).is_none());
+        assert!(verified_mapping(physical, moved, pixels).is_none());
+        assert!(verified_mapping(None, physical, pixels).is_none());
+        assert!(verified_mapping(physical, None, pixels).is_none());
+        assert_eq!(verified_mapping(physical, physical, pixels), physical);
+    }
+
+    #[test]
+    fn replay_preserves_source_dimensions_while_shrinking_the_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.png");
+        RgbaImage::new(120, 240).save(&path).unwrap();
+        let frame = load_frame_from_path(&path, 80).unwrap();
+        let jpeg = image::load_from_memory(&frame.bytes).unwrap();
+        assert_eq!((jpeg.width(), jpeg.height()), (40, 80));
+        assert_eq!(frame.source_size, (120, 240));
+        assert!(frame.desktop.is_none());
+        assert!(load_frame_from_path(&path, 320).unwrap().desktop.is_none());
+    }
+
+    #[test]
+    fn live_mapping_is_independent_of_the_encoded_image() {
+        let monitor = MonitorGeometry::new(7, -1920, -1080, 1920, 1080);
+        let frame = model_frame(RgbaImage::new(192, 108), 48, monitor).unwrap();
+        let desktop = frame.desktop.unwrap();
+        assert_eq!(crate::input::to_screen_pixels(1.0, 1.0, &desktop), (-1, -1));
+        assert_eq!(
+            crate::input::to_screen_pixels(0.5, 0.5, &desktop),
+            (-960, -540)
+        );
+        assert!(MonitorGeometry::new(7, 0, 0, 0, 10).is_none());
+        assert!(MonitorGeometry::new(7, i32::MAX, 0, 2, 1).is_none());
+    }
 
     #[test]
     fn resizes_longest_side_and_preserves_aspect() {

@@ -1,20 +1,20 @@
 use crate::agent::Action;
-use crate::capture::ScreenFrame;
+use crate::capture::MonitorGeometry;
 use anyhow::{Context, Result};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::thread;
 use std::time::Duration;
 
 /// Executes model actions against the desktop.
 pub trait InputExecutor {
-    fn execute(&mut self, action: &Action, frame: &ScreenFrame) -> Result<()>;
+    fn execute(&mut self, action: &Action, frame: &MonitorGeometry) -> Result<()>;
 }
 
 /// Used for dry runs and planning-only sessions.
 pub struct NoopInput;
 
 impl InputExecutor for NoopInput {
-    fn execute(&mut self, _action: &Action, _frame: &ScreenFrame) -> Result<()> {
+    fn execute(&mut self, _action: &Action, _frame: &MonitorGeometry) -> Result<()> {
         Ok(())
     }
 }
@@ -30,10 +30,28 @@ impl EnigoExecutor {
             Enigo::new(&Settings::default()).context("failed to initialize input backend")?;
         Ok(Self { enigo })
     }
+
+    // Enigo 0.6.1 normalizes absolute Windows coordinates against the primary display.
+    #[cfg(windows)]
+    fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos;
+        // SAFETY: the API takes only signed physical desktop coordinates, no pointers.
+        if unsafe { SetPhysicalCursorPos(x, y) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("move mouse failed");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        self.enigo
+            .move_mouse(x, y, enigo::Coordinate::Abs)
+            .context("move mouse failed")
+    }
 }
 
 impl InputExecutor for EnigoExecutor {
-    fn execute(&mut self, action: &Action, frame: &ScreenFrame) -> Result<()> {
+    fn execute(&mut self, action: &Action, frame: &MonitorGeometry) -> Result<()> {
         match action {
             Action::Click {
                 x,
@@ -42,9 +60,7 @@ impl InputExecutor for EnigoExecutor {
                 count,
             } => {
                 let (px, py) = to_screen_pixels(*x, *y, frame);
-                self.enigo
-                    .move_mouse(px, py, Coordinate::Abs)
-                    .context("move mouse failed")?;
+                self.move_to(px, py)?;
                 let button = parse_button(button.as_deref());
                 let count = count.unwrap_or(1).clamp(1, 3);
                 for index in 0..count {
@@ -58,9 +74,7 @@ impl InputExecutor for EnigoExecutor {
             }
             Action::DoubleClick { x, y } => {
                 let (px, py) = to_screen_pixels(*x, *y, frame);
-                self.enigo
-                    .move_mouse(px, py, Coordinate::Abs)
-                    .context("move mouse failed")?;
+                self.move_to(px, py)?;
                 for _ in 0..2 {
                     self.enigo
                         .button(Button::Left, Direction::Click)
@@ -70,29 +84,23 @@ impl InputExecutor for EnigoExecutor {
             }
             Action::RightClick { x, y } => {
                 let (px, py) = to_screen_pixels(*x, *y, frame);
-                self.enigo
-                    .move_mouse(px, py, Coordinate::Abs)
-                    .context("move mouse failed")?;
+                self.move_to(px, py)?;
                 self.enigo
                     .button(Button::Right, Direction::Click)
                     .context("mouse click failed")?;
             }
             Action::Move { x, y } => {
                 let (px, py) = to_screen_pixels(*x, *y, frame);
-                self.enigo
-                    .move_mouse(px, py, Coordinate::Abs)
-                    .context("move mouse failed")?;
+                self.move_to(px, py)?;
             }
             Action::Drag { x1, y1, x2, y2 } => {
                 let (start_x, start_y) = to_screen_pixels(*x1, *y1, frame);
                 let (end_x, end_y) = to_screen_pixels(*x2, *y2, frame);
-                self.enigo
-                    .move_mouse(start_x, start_y, Coordinate::Abs)
-                    .context("move mouse failed")?;
+                self.move_to(start_x, start_y)?;
                 self.enigo
                     .button(Button::Left, Direction::Press)
                     .context("mouse press failed")?;
-                let moved = self.enigo.move_mouse(end_x, end_y, Coordinate::Abs);
+                let moved = self.move_to(end_x, end_y);
                 let released = self.enigo.button(Button::Left, Direction::Release);
                 moved.context("mouse drag move failed")?;
                 released.context("mouse release failed")?;
@@ -100,15 +108,12 @@ impl InputExecutor for EnigoExecutor {
             Action::Scroll { x, y, dy } => {
                 if let (Some(x), Some(y)) = (x, y) {
                     let (px, py) = to_screen_pixels(*x, *y, frame);
-                    self.enigo
-                        .move_mouse(px, py, Coordinate::Abs)
-                        .context("move mouse failed")?;
+                    self.move_to(px, py)?;
                 }
-                let amount = dy.round() as i32;
+                let amount = scroll_amount(*dy);
                 if amount != 0 {
-                    // Positive dy scrolls down; enigo uses positive values for up.
                     self.enigo
-                        .scroll(-amount, Axis::Vertical)
+                        .scroll(amount, Axis::Vertical)
                         .context("mouse scroll failed")?;
                 }
             }
@@ -164,6 +169,11 @@ impl InputExecutor for EnigoExecutor {
     }
 }
 
+fn scroll_amount(dy: f64) -> i32 {
+    // Enigo 0.6.1 already uses positive vertical steps for downward motion.
+    dy.round() as i32
+}
+
 fn parse_button(button: Option<&str>) -> Button {
     match button
         .unwrap_or("left")
@@ -179,22 +189,20 @@ fn parse_button(button: Option<&str>) -> Button {
 
 /// Convert normalized [0..1] coordinates from the screenshot into absolute
 /// desktop pixels, accounting for the selected monitor's desktop origin.
-pub fn to_screen_pixels(x: f64, y: f64, frame: &ScreenFrame) -> (i32, i32) {
-    let normalized_x = if x.is_finite() {
-        x.clamp(0.0, 1.0)
-    } else {
-        0.0
+pub fn to_screen_pixels(x: f64, y: f64, monitor: &MonitorGeometry) -> (i32, i32) {
+    let axis = |value: f64, origin: i32, size: u32| {
+        let normalized = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let local = (normalized * f64::from(size)).round() as u32;
+        origin.saturating_add_unsigned(local.min(size - 1))
     };
-    let normalized_y = if y.is_finite() {
-        y.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let width = f64::from(frame.screen_width.max(1));
-    let height = f64::from(frame.screen_height.max(1));
-    let px = frame.origin_x + (normalized_x * width).round() as i32;
-    let py = frame.origin_y + (normalized_y * height).round() as i32;
-    (px, py)
+    (
+        axis(x, monitor.x, monitor.width),
+        axis(y, monitor.y, monitor.height),
+    )
 }
 
 fn parse_modifiers(names: &[String]) -> Result<Vec<Key>> {
@@ -251,24 +259,25 @@ fn special_key(name: &str) -> Option<Key> {
 mod tests {
     use super::*;
 
-    fn frame() -> ScreenFrame {
-        ScreenFrame {
-            bytes: Vec::new(),
-            mime: "image/jpeg",
-            origin_x: 1920,
-            origin_y: -100,
-            screen_width: 1920,
-            screen_height: 1080,
-        }
+    fn frame() -> MonitorGeometry {
+        MonitorGeometry::new(7, 1920, -100, 1920, 1080).unwrap()
     }
 
     #[test]
     fn maps_normalized_coordinates_to_monitor_pixels() {
         assert_eq!(to_screen_pixels(0.0, 0.0, &frame()), (1920, -100));
         assert_eq!(to_screen_pixels(0.5, 0.5, &frame()), (2880, 440));
-        assert_eq!(to_screen_pixels(1.0, 1.0, &frame()), (3840, 980));
-        assert_eq!(to_screen_pixels(-1.0, 2.0, &frame()), (1920, 980));
+        assert_eq!(to_screen_pixels(1.0, 1.0, &frame()), (3839, 979));
+        assert_eq!(to_screen_pixels(-1.0, 2.0, &frame()), (1920, 979));
+        assert_eq!(to_screen_pixels(0.99999, 0.99999, &frame()), (3839, 979));
         assert_eq!(to_screen_pixels(f64::NAN, 0.5, &frame()), (1920, 440));
+    }
+
+    #[test]
+    fn enigo_scroll_is_positive_down_and_negative_up() {
+        assert_eq!(scroll_amount(3.0), 3);
+        assert_eq!(scroll_amount(-1.6), -2);
+        assert_eq!(scroll_amount(0.3), 0);
     }
 
     #[test]

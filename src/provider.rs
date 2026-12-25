@@ -108,8 +108,8 @@ pub fn build_user_prompt(
             .join("\n")
     };
     format!(
-        "TASK: {task}\nSTEP: {step}/{max_steps}\nSCREEN: {}x{} pixels (coordinates are normalized 0..1)\nPREVIOUS ACTIONS:\n{history_text}\nChoose the next single action as JSON.",
-        frame.screen_width, frame.screen_height
+        "TASK: {task}\nSTEP: {step}/{max_steps}\nSOURCE IMAGE: {}x{} pixels (coordinates are normalized 0..1)\nPREVIOUS ACTIONS:\n{history_text}\nChoose the next single action as JSON.",
+        frame.source_size.0, frame.source_size.1
     )
 }
 
@@ -194,10 +194,8 @@ mod tests {
         ScreenFrame {
             bytes: b"jpeg-bytes".to_vec(),
             mime: "image/jpeg",
-            origin_x: 0,
-            origin_y: 0,
-            screen_width: 1920,
-            screen_height: 1080,
+            source_size: (1920, 1080),
+            desktop: None,
         }
     }
 

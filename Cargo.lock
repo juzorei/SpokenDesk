@@ -2281,7 +2281,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "wiremock",
+ "x11rb",
+ "x11rb-protocol",
  "xcap",
 ]
 

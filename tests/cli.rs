@@ -361,13 +361,217 @@ async fn do_accepts_audio_file_with_command_stt() {
     assert!(prompt.contains("TASK: turn on dark mode"));
 }
 
+fn run_preview(dir: &std::path::Path, annotations: Option<&str>) -> Output {
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(dir)
+        .args(["preview", "plan.json"])
+        .env_remove("SPOKENDESK_API_KEY")
+        .env_remove("SPOKENDESK_STT_API_KEY")
+        .env("SPOKENDESK_BASE_URL", "not a URL")
+        .env("SPOKENDESK_STT_COMMAND", "not-an-stt-command")
+        .env("SPOKENDESK_TTS_COMMAND", "not-a-tts-command");
+    if let Some(path) = annotations {
+        command.args(["--annotations", path]);
+    }
+    command.output().expect("run preview")
+}
+
+#[test]
+fn preview_exports_only_numbered_actions_and_centered_voicelens_circles() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = json!({
+        "task": "PRIVATE_TASK", "summary": "PRIVATE_RESULT",
+        "reached_max_steps": false, "cancelled": false,
+        "steps": [
+            {"step": 90, "executed": false, "action": "click", "x": 0.28, "y": 0.33},
+            {"step": 23, "executed": false, "action": "drag", "x1": 0, "y1": 1, "x2": 0.99, "y2": 0.01},
+            {"action": "type", "text": "PRIVATE_TEXT\n3. Fake click"},
+            {"action": "key", "key": "PRIVATE_KEY", "modifiers": ["PRIVATE_MODIFIER"]},
+            {"action": "wait", "seconds": 9876},
+            {"action": "scroll", "dy": -4321},
+            {"action": "move", "x": 0.5, "y": 0.5},
+            {"action": "scroll", "dy": 1234, "x": 1, "y": 0},
+            {"action": "done", "summary": "PRIVATE_MESSAGE"}
+        ]
+    });
+    std::fs::write(dir.path().join("plan.json"), plan.to_string()).unwrap();
+    let start = std::time::Instant::now();
+    let output = run_preview(dir.path(), Some("marks.json"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "preview waited: {elapsed:?}"
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let answer = "Preview only, no actions executed.\n\
+                  1. Left click at (0.28, 0.33)\n\
+                  2. Drag from (0, 1) to (0.99, 0.01)\n\
+                  3. Type text\n4. Press key\n5. Wait\n6. Scroll\n\
+                  7. Move to (0.5, 0.5)\n8. Scroll at (1, 0)\n9. Done";
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{answer}\n")
+    );
+    let marks = std::fs::read(dir.path().join("marks.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&marks).unwrap(),
+        json!({"answer": answer, "annotations": [
+            {"kind":"circle", "x":0.26, "y":0.31, "w":0.04, "h":0.04, "text":"1"},
+            {"kind":"circle", "x":0.0, "y":0.96, "w":0.04, "h":0.04, "text":"2a"},
+            {"kind":"circle", "x":0.96, "y":0.0, "w":0.04, "h":0.04, "text":"2b"},
+            {"kind":"circle", "x":0.48, "y":0.48, "w":0.04, "h":0.04, "text":"7"},
+            {"kind":"circle", "x":0.96, "y":0.0, "w":0.04, "h":0.04, "text":"8"}
+        ]})
+    );
+}
+
+#[test]
+fn preview_accepts_action_arrays_without_creating_an_export_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.json");
+    let actions = json!([
+        {"action":"right_click", "x":0, "y":1},
+        {"action":"middle_click", "x":0.5, "y":0.5},
+        {"action":"doubleclick", "x":0.4, "y":0.3},
+        {"action":"click", "button":"RIGHT", "count":2, "x":0.4, "y":0.3},
+        {"action":"click", "clicks":2, "x":0, "y":1},
+        {"action":"hotkey", "keys":["ctrl", "PRIVATE_KEY"]},
+        {"action":"finish", "message":"PRIVATE_MESSAGE"}
+    ]);
+    std::fs::write(&path, actions.to_string()).unwrap();
+    let output = run_preview(dir.path(), None);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Preview only, no actions executed.\n\
+         1. Right click at (0, 1)\n2. Middle click at (0.5, 0.5)\n\
+         3. Double click at (0.4, 0.3)\n4. Double right click at (0.4, 0.3)\n\
+         5. Double click at (0, 1)\n6. Press key\n7. Done\n"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn preview_fifty_tiny_drags_fit_alwaysdesk_stdin_without_rounding() {
+    let dir = tempfile::tempdir().unwrap();
+    let drag = json!({"action":"drag", "x1":1e-300, "y1":1e-300, "x2":1e-300, "y2":1e-300});
+    let plan = serde_json::to_vec(&vec![drag; 50]).unwrap();
+    std::fs::write(dir.path().join("plan.json"), plan).unwrap();
+    let output = run_preview(dir.path(), None);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.len() <= 32_000,
+        "preview size: {} bytes",
+        report.len()
+    );
+    assert_eq!(
+        report
+            .matches("Drag from (1e-300, 1e-300) to (1e-300, 1e-300)")
+            .count(),
+        50
+    );
+}
+
+#[test]
+fn preview_errors_do_not_echo_input_or_publish_partial_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.json");
+    let marks = dir.path().join("marks.json");
+    let mut oversized = r#"[{"action":"type","text":"PRIVATE_TEXT"}]"#.to_string();
+    oversized.push_str(&" ".repeat(1024 * 1024));
+    for (input, expected) in [
+        (r#"{"PRIVATE_DATA":"unfinished"#, "JSON"),
+        (
+            r#"[{"action":"type","text":"PRIVATE_TEXT"},{"action":"PRIVATE_ACTION"}]"#,
+            "step 2",
+        ),
+        (
+            r#"[{"action":"click","x":"PRIVATE_COORD","y":0}]"#,
+            "step 1",
+        ),
+        (
+            r#"[{"action":"key","modifiers":["PRIVATE_KEY"]}]"#,
+            "step 1",
+        ),
+        (r#"[{"action":"hotkey","keys":["ctrl",null]}]"#, "step 1"),
+        (r#"[{"action":"hotkey","keys":["ctrl",42]}]"#, "step 1"),
+        (r#"[{"action":"hotkey","keys":["ctrl",""]}]"#, "step 1"),
+        (
+            r#"[{"action":"move","x":0,"y":1},{"action":"hotkey","key":"ctrl+"}]"#,
+            "step 2",
+        ),
+        (r#"[{"action":"click","x":0,"y":0,"clicks":-1}]"#, "step 1"),
+        (
+            r#"[{"action":"click","x":0,"y":0,"clicks":"PRIVATE_COUNT"}]"#,
+            "step 1",
+        ),
+        (
+            r#"{"steps":[{"action":"type","text":"PRIVATE_TEXT"}],"steps":[{"action":"wait","seconds":1}]}"#,
+            "JSON",
+        ),
+        (
+            r#"[{"action":"click","x":"PRIVATE_COORD","x":0,"y":0}]"#,
+            "JSON",
+        ),
+        (
+            r#"{"steps":[{"action":"move","x":0,"\u0078":1,"y":0}]}"#,
+            "JSON",
+        ),
+        (
+            r#"[{"action":"wait","seconds":1,"PRIVATE_FIELD":0,"PRIVATE_FIELD":1}]"#,
+            "JSON",
+        ),
+        (oversized.as_str(), "too large"),
+    ] {
+        std::fs::write(&path, input).unwrap();
+        let output = run_preview(dir.path(), Some("marks.json"));
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(
+            !stderr.contains("PRIVATE") && !stderr.contains("ctrl"),
+            "{stderr}"
+        );
+        assert!(!marks.exists());
+    }
+}
+
+#[test]
+fn preview_never_overwrites_the_plan_aliases_or_existing_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.json");
+    let alias = dir.path().join("alias.json");
+    let marks = dir.path().join("marks.json");
+    let input = r#"[{"action":"type","text":"PRIVATE_TEXT"}]"#;
+    std::fs::write(&path, input).unwrap();
+    std::fs::hard_link(&path, &alias).unwrap();
+    std::fs::write(&marks, "existing").unwrap();
+    for output_path in ["plan.json", "./plan.json", "alias.json", "marks.json"] {
+        let output = run_preview(dir.path(), Some(output_path));
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("annotations"), "{stderr}");
+        assert!(!stderr.contains("PRIVATE"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), input);
+        assert_eq!(std::fs::read_to_string(&marks).unwrap(), "existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+}
+
 #[test]
 fn help_and_version_work() {
     let output = run_cli(&["--help".into()], &[]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("Speak or type a task"));
-    for subcommand in ["do", "voice", "capture", "transcribe", "devices"] {
+    for subcommand in ["do", "voice", "preview", "capture", "transcribe", "devices"] {
         assert!(help.contains(subcommand), "missing {subcommand} in help");
     }
     let output = run_cli(&["--version".into()], &[]);
